@@ -104,6 +104,14 @@
   .mode-choose .composer,.mode-wait .composer{opacity:.4;pointer-events:none;filter:grayscale(1)}
   #choose{display:none;flex-direction:column;gap:8px;padding:8px 8px 2px;flex-shrink:0}
   .mode-choose #choose{display:flex}
+  /* paused by Mr. Harony (for example during an exam): nothing can be sent until the time is over */
+  #paused{display:none;flex-direction:column;align-items:center;gap:4px;text-align:center;margin:6px 8px calc(10px + env(safe-area-inset-bottom));padding:16px 14px;background:#fff8e1;color:#5d4200;border:2px solid #f0b429;border-radius:16px;flex-shrink:0}
+  body.dark #paused{background:#3a2f12;color:#ffe2a0;border-color:#b58a1c}
+  #paused .pic{font-size:30px;line-height:1}
+  #paused b{font-size:17px}
+  #paused span{font-size:14.5px;line-height:1.4}
+  .mode-paused #paused{display:flex}
+  .mode-paused .composer{display:none}
   #limitNote{display:none;text-align:center;font-size:13.5px;color:var(--muted);padding:0 10px}
   .cbtns{display:flex;gap:8px}
   .cbtns button{flex:1;padding:12px 8px;border-radius:24px;font-weight:700;font-size:15px;line-height:1.25;background:var(--pill);color:var(--accent);box-shadow:0 1px 2px rgba(11,20,26,.2)}
@@ -262,6 +270,7 @@
       <button id="bFollow">↩️ Continue this question</button>
     </div>
   </div>
+  <div id="paused"><div class="pic">⏸</div><b>Quick Ask is paused</b><span id="pausedTxt"></span></div>
   <div id="newq">
     <div class="nqhead"><b>❓ New question</b><button id="nqClose" title="Cancel">✕</button></div>
     <div class="nqsub">Go straight to your question: add a photo of it, type it, or both.</div>
@@ -367,6 +376,20 @@
     q.title = `${left} of ${limit} questions left today`;
   }
   function clearQuota(){ quota = null; $('quota').hidden = true; }
+
+  /* ---------- paused by Mr. Harony (exam time): the server says until when; it starts again by itself ---------- */
+  let pauseUntil = 0, pauseTimer = 0;
+  const isPaused = () => pauseUntil > Date.now();
+  function setPause(iso){
+    const was = isPaused(), t = Date.parse(String(iso || '')); pauseUntil = !isNaN(t) && t > Date.now() ? t : 0;
+    clearTimeout(pauseTimer);
+    if (pauseUntil){
+      const when = new Date(pauseUntil).toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit', hour12: true });
+      $('pausedTxt').textContent = `Because of an exam. It will be back on ${when}.`;
+      pauseTimer = setTimeout(() => { pauseUntil = 0; if (!busy) afterAnswer(); if (!TEST_MODE) refreshQuota(); }, Math.min(pauseUntil - Date.now() + 1500, 2147000000));
+    }
+    if (was !== isPaused() && !busy && $('chat').classList.contains('on')) afterAnswer();   // only when it really changed, so nothing the student is typing is lost
+  }
   async function refreshQuota(){
     // also re-checks the saved login when the page is opened again
     try {
@@ -374,6 +397,7 @@
       const d = await r.json();
       if (d && d.ok === false){ logout('Wrong username or password. Please log in again.'); return; }
       if (d && d.limit) setQuota(d.used, d.limit);
+      if (d && 'pauseUntil' in d) setPause(d.pauseUntil);
     } catch (e) { /* no internet right now: the chat still opens, the server checks again with every question */ }
   }
   function logout(msg){
@@ -400,6 +424,7 @@
         const d = await r.json();
         if (!d || !d.ok){ $('lgErr').textContent = (d && d.message) || 'Wrong username or password.'; return; }
         if (d.limit) setQuota(d.used, d.limit);
+        if ('pauseUntil' in d) setPause(d.pauseUntil);
       }
       user = u; pass = p; store.set(K_USER, u); store.set(K_PASS, p);
       startChat(true);
@@ -431,11 +456,12 @@
 
   /* ---------- New question / Follow up ---------- */
   function setMode(m){
-    document.body.classList.remove('mode-choose','mode-compose','mode-wait','mode-newq'); document.body.classList.add('mode-' + m);
+    document.body.classList.remove('mode-choose','mode-compose','mode-wait','mode-newq','mode-paused'); document.body.classList.add('mode-' + m);
     $('text').disabled = m !== 'compose';
   }
   function afterAnswer(){
     if (busy) return setMode('wait');
+    if (isPaused()) return setMode('paused');
     const f = cur();
     if (!f){ openNewQ(); return; }
     const full = asked(f) >= MAX_PER_FRAME;
@@ -626,6 +652,7 @@
   /* ---------- send: same request as Quick Ask {username, password, question, image_1..3} ---------- */
   async function ask(question, images){
     if (busy){ toast('Please wait for the answer to your last question'); return false; }
+    if (isPaused()){ afterAnswer(); return false; }
     const thumbs = await Promise.all(images.map(thumbOf).map(p => p.catch(() => '')));
     const mode = intent === 'follow' && cur() && asked(cur()) < MAX_PER_FRAME ? 'followup' : 'new';
     if (mode === 'new'){ frames.push({ id: 'f' + Date.now(), t: Date.now(), msgs: [] }); frames = frames.slice(-MAX_FRAMES); }
@@ -635,7 +662,7 @@
     setTimeout(() => { m.delivered = true; render(); }, 300);
     setTimeout(() => { m.read = true; $('status').textContent = 'typing…'; saveFrames(); render(); }, 700);
 
-    let answer, failed = false;
+    let answer, failed = false, pausedNow = null;
     try {
       if (TEST_MODE){
         await new Promise(r => setTimeout(r, 2200));
@@ -652,7 +679,7 @@
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const raw = await r.text(); let d = null;
         try { d = JSON.parse(raw); } catch (e) { d = null; }
-        if (d && typeof d === 'object' && 'answer' in d){ answer = String(d.answer || ''); if (d.limit) setQuota(d.used, d.limit); }
+        if (d && typeof d === 'object' && 'answer' in d){ answer = String(d.answer || ''); if (d.limit) setQuota(d.used, d.limit); if (d.paused) pausedNow = d.pauseUntil || ''; }
         else answer = raw;
         if (!answer.trim()) throw new Error('empty answer');
       }
@@ -662,6 +689,13 @@
       frame.msgs.pop(); if (!frame.msgs.length) frames.pop();
       busy = false; $('status').textContent = 'online'; saveFrames();
       logout('Wrong username or password. Please log in again.');
+      return false;
+    }
+    if (pausedNow !== null && !failed){
+      // paused while this page was open: the question was not accepted and not counted, so take it back
+      frame.msgs.pop(); if (!frame.msgs.length) frames.pop();
+      busy = false; $('status').textContent = 'online'; saveFrames(); render();
+      setPause(pausedNow); if (!isPaused()) { toast(answer); afterAnswer(); }
       return false;
     }
     frame.msgs.push({ role: failed ? 'err' : 'ai', text: answer, t: Date.now() });
